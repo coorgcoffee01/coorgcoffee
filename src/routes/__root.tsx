@@ -9,7 +9,7 @@ import {
   Scripts,
   useLocation,
 } from '@tanstack/react-router';
-import { useEffect, useState, type ReactNode } from 'react';
+import { useState, type ReactNode } from 'react';
 
 import appCss from '../styles.css?url';
 import { ThemeProvider } from '../context/ThemeContext';
@@ -129,8 +129,8 @@ export const Route = createRootRouteWithContext<{ queryClient: QueryClient }>()(
       { property: 'og:image', content: 'https://coorgcoffees.in/coorg-logo-circle.png' },
       { property: 'og:image:secure_url', content: 'https://coorgcoffees.in/coorg-logo-circle.png' },
       { property: 'og:image:type', content: 'image/png' },
-      { property: 'og:image:width', content: '1024' },
-      { property: 'og:image:height', content: '1024' },
+      { property: 'og:image:width', content: '512' },
+      { property: 'og:image:height', content: '512' },
       { property: 'og:image:alt', content: 'Coorg Coffee Official Emblem - Pure Estate Harvest Madikeri' },
       { name: 'twitter:card', content: 'summary_large_image' },
       { name: 'twitter:title', content: 'Coorg Coffee — Authentic Coorg Coffee Beans & Filter Coffee Powder Online' },
@@ -300,36 +300,6 @@ function RootComponent() {
   const location = useLocation();
   const isLoading = useRouterState({ select: (s) => s.isLoading });
   const [isSearchOpen, setIsSearchOpen] = useState(false);
-
-  // Bust stale Safari/Chrome favicon cache on client mount
-  useEffect(() => {
-    if (typeof window === 'undefined') return;
-    try {
-      const existingIcons = document.querySelectorAll<HTMLLinkElement>("link[rel*='icon']");
-      existingIcons.forEach((el) => el.remove());
-
-      const svg = document.createElement('link');
-      svg.rel = 'icon';
-      svg.type = 'image/svg+xml';
-      svg.href = `/favicon.svg?v=${Date.now()}`;
-      document.head.appendChild(svg);
-
-      const png = document.createElement('link');
-      png.rel = 'icon';
-      png.type = 'image/png';
-      png.sizes = '32x32';
-      png.href = `/favicon-32x32.png?v=${Date.now()}`;
-      document.head.appendChild(png);
-
-      const ico = document.createElement('link');
-      ico.rel = 'shortcut icon';
-      ico.type = 'image/x-icon';
-      ico.href = `/favicon.ico?v=${Date.now()}`;
-      document.head.appendChild(ico);
-    } catch {
-      // Ignore in non-browser environments
-    }
-  }, []);
 
   const isAdminRoute = location.pathname.startsWith('/admin');
 
