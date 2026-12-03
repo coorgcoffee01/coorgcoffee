@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useState, useEffect } from 'react';
 import { createFileRoute, Link } from '@tanstack/react-router';
 import { Package, Heart, LogOut, User, MapPin, Search } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
@@ -12,6 +12,18 @@ function AccountPage() {
   const { user, isUserLoggedIn, loginUser, logoutUser, wishlist } = useAuth();
   const [emailInput, setEmailInput] = useState('');
   const [nameInput, setNameInput] = useState('');
+  const [, setSyncTick] = useState(0);
+
+  useEffect(() => {
+    const onUpdate = () => setSyncTick((t) => t + 1);
+    onUpdate();
+    window.addEventListener('coorg_store_updated', onUpdate);
+    window.addEventListener('storage', onUpdate);
+    return () => {
+      window.removeEventListener('coorg_store_updated', onUpdate);
+      window.removeEventListener('storage', onUpdate);
+    };
+  }, []);
 
   const orders = getOrders();
   const wishlistProducts = getProducts().filter((p) => wishlist.includes(p.id));

@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import { createFileRoute } from '@tanstack/react-router';
 import { Image as ImageIcon, Plus, Edit2, Trash2, X, Save, Eye } from 'lucide-react';
 import { AdminLayout } from '../../components/admin/AdminLayout';
@@ -18,6 +18,16 @@ function AdminBannersPage() {
   const [isModalOpen, setIsModalOpen] = useState(false);
 
   const refreshBanners = () => setBanners(getBanners());
+
+  useEffect(() => {
+    refreshBanners();
+    window.addEventListener('coorg_store_updated', refreshBanners);
+    window.addEventListener('storage', refreshBanners);
+    return () => {
+      window.removeEventListener('coorg_store_updated', refreshBanners);
+      window.removeEventListener('storage', refreshBanners);
+    };
+  }, []);
 
   const handleOpenAddModal = () => {
     setEditingBanner({

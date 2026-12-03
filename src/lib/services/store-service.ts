@@ -63,15 +63,16 @@ function setStored<T>(key: string, value: T): void {
   }
 }
 
-async function syncFirestoreDoc(collectionName: string, docId: string, data: any) {
+async function syncFirestoreDoc(collectionName: string, docId: string, data: any): Promise<boolean> {
   if (!db) {
     console.warn(`[Firebase] Firestore DB not initialized. Skipping sync for ${collectionName}/${docId}`);
-    return;
+    return false;
   }
   try {
     const cleanData = JSON.parse(JSON.stringify(data));
     await setDoc(doc(db, collectionName, docId), cleanData, { merge: true });
     console.log(`[Firebase] Successfully saved document to Cloud Firestore: ${collectionName}/${docId}`);
+    return true;
   } catch (err: any) {
     console.error(`[Firebase] Cloud Firestore write failed for ${collectionName}/${docId}:`, err?.message || err);
     if (err?.code === 'permission-denied' || String(err).includes('permission')) {
@@ -79,10 +80,40 @@ async function syncFirestoreDoc(collectionName: string, docId: string, data: any
         '[Firebase] SECURITY RULES NOTICE: Open Firebase Console -> Cloud Firestore -> Rules tab and set "allow read, write: if true;" to enable Firestore document writes.'
       );
     }
+    return false;
   }
 }
 
+async function deleteFirestoreDoc(collectionName: string, docId: string): Promise<boolean> {
+  if (!db) return false;
+  try {
+    await deleteDoc(doc(db, collectionName, docId));
+    return true;
+  } catch (err: any) {
+    console.warn(`[Firebase] Cloud Firestore delete warning for ${collectionName}/${docId}:`, err?.message || err);
+    return false;
+  }
+}
+
+function normalizeProductImages(images: unknown, fallback?: string[]): string[] {
+  const source = Array.isArray(images) && images.length > 0 ? images : (fallback || []);
+  return source
+    .filter((img): img is string => typeof img === 'string' && img.trim().length > 0)
+    .map((img) => {
+      // Normalize legacy coffee packet .png paths that were replaced with optimized .jpg files
+      if (/^\/products\/[a-z0-9-]+\.png(\?.*)?$/i.test(img)) {
+        return img.replace(/\.png(\?.*)?$/i, '.jpg?v=5');
+      }
+      return img;
+    });
+}
+
 let firestoreSyncStarted = false;
+let productsSyncedFromCloud = false;
+
+export function hasProductsSyncedFromCloud(): boolean {
+  return productsSyncedFromCloud;
+}
 
 export function initFirestoreSync() {
   if (typeof window === 'undefined' || firestoreSyncStarted || !db) return;
@@ -195,6 +226,238 @@ export function initFirestoreSync() {
   } catch (err) {
     console.warn('[Firestore] Failed to attach reviews listener:', err);
   }
+
+  // 3. PRODUCTS REAL-TIME SYNC FROM CLOUD FIRESTORE (CROSS-DOMAIN ADMIN -> STOREFRONT)
+  try {
+    const productsCol = collection(db, 'products');
+    onSnapshot(
+      productsCol,
+      (snapshot) => {
+        const seedMap = new Map<string, Product>(INITIAL_PRODUCTS.map((p) => [p.id, p]));
+        const productMap = new Map<string, Product>(INITIAL_PRODUCTS.map((p) => [p.id, p]));
+        const customProducts: Product[] = [];
+
+        snapshot.forEach((docSnap) => {
+          const data = docSnap.data() as Partial<Product> & { isPermanentlyDeleted?: boolean };
+          if (!data) return;
+          const docId = docSnap.id;
+
+          if (data.isPermanentlyDeleted) {
+            productMap.delete(docId);
+            return;
+          }
+
+          const seed = seedMap.get(docId);
+          if (seed) {
+            const mergedImages = normalizeProductImages(data.images, seed.images);
+            const mergedDescription =
+              typeof data.description === 'string' && data.description.trim().length > 0
+                ? data.description
+                : seed.description;
+            // If admin edited description without a separate shortDescription edit, reflect the updated description on /shop cards too
+            const mergedShortDescription =
+              typeof data.shortDescription === 'string' && data.shortDescription !== seed.shortDescription
+                ? data.shortDescription
+                : mergedDescription !== seed.description
+                  ? mergedDescription
+                  : seed.shortDescription;
+
+            const merged: Product = {
+              ...seed,
+              ...data,
+              id: docId,
+              images: mergedImages,
+              description: mergedDescription,
+              ...(mergedShortDescription !== undefined && { shortDescription: mergedShortDescription }),
+              variants:
+                Array.isArray(data.variants) && data.variants.length > 0
+                  ? data.variants
+                  : seed.variants,
+            };
+            productMap.set(docId, merged);
+          } else if (data.name && Array.isArray(data.variants) && data.variants.length > 0) {
+            const customProd: Product = {
+              ...(data as Product),
+              id: docId,
+              images: normalizeProductImages(data.images, ['/products/blend-roasted-beans.jpg']),
+              active: data.active !== undefined ? data.active : true,
+            };
+            customProducts.push(customProd);
+          }
+        });
+
+        customProducts.sort((a, b) => {
+          const timeA = new Date(a.createdAt || 0).getTime();
+          const timeB = new Date(b.createdAt || 0).getTime();
+          return timeB - timeA;
+        });
+
+        const mergedProducts = [...customProducts, ...Array.from(productMap.values())];
+        productsSyncedFromCloud = true;
+        setStored(STORAGE_KEYS.PRODUCTS, mergedProducts);
+        notifyStoreUpdated('products');
+      },
+      (err) => {
+        productsSyncedFromCloud = true;
+        console.warn('[Firestore] Products listener warning:', err?.message || err);
+      }
+    );
+  } catch (err) {
+    console.warn('[Firestore] Failed to attach products listener:', err);
+  }
+
+  // 4. CATEGORIES REAL-TIME SYNC FROM CLOUD FIRESTORE
+  try {
+    const categoriesCol = collection(db, 'categories');
+    onSnapshot(
+      categoriesCol,
+      (snapshot) => {
+        if (snapshot.empty) return;
+        const catMap = new Map<string, Category>(INITIAL_CATEGORIES.map((c) => [c.id, c]));
+        snapshot.forEach((docSnap) => {
+          const data = docSnap.data() as Partial<Category> & { isPermanentlyDeleted?: boolean };
+          if (!data) return;
+          if (data.isPermanentlyDeleted) {
+            catMap.delete(docSnap.id);
+            return;
+          }
+          if (data.name) {
+            const existing = catMap.get(docSnap.id);
+            catMap.set(docSnap.id, { ...(existing || {}), ...(data as Category), id: docSnap.id });
+          }
+        });
+        const mergedCats = Array.from(catMap.values()).sort(
+          (a, b) => (a.sortOrder ?? 99) - (b.sortOrder ?? 99)
+        );
+        setStored(STORAGE_KEYS.CATEGORIES, mergedCats);
+        notifyStoreUpdated('categories');
+      },
+      (err) => {
+        console.warn('[Firestore] Categories listener warning:', err?.message || err);
+      }
+    );
+  } catch (err) {
+    console.warn('[Firestore] Failed to attach categories listener:', err);
+  }
+
+  // 5. COUPONS REAL-TIME SYNC FROM CLOUD FIRESTORE
+  try {
+    const couponsCol = collection(db, 'coupons');
+    onSnapshot(
+      couponsCol,
+      (snapshot) => {
+        if (snapshot.empty) return;
+        const couponMap = new Map<string, Coupon>(INITIAL_COUPONS.map((c) => [c.id, c]));
+        snapshot.forEach((docSnap) => {
+          const data = docSnap.data() as Partial<Coupon> & { isPermanentlyDeleted?: boolean };
+          if (!data) return;
+          if (data.isPermanentlyDeleted) {
+            couponMap.delete(docSnap.id);
+            return;
+          }
+          if (data.code) {
+            const existing = couponMap.get(docSnap.id);
+            couponMap.set(docSnap.id, { ...(existing || {}), ...(data as Coupon), id: docSnap.id });
+          }
+        });
+        setStored(STORAGE_KEYS.COUPONS, Array.from(couponMap.values()));
+        notifyStoreUpdated('coupons');
+      },
+      (err) => {
+        console.warn('[Firestore] Coupons listener warning:', err?.message || err);
+      }
+    );
+  } catch (err) {
+    console.warn('[Firestore] Failed to attach coupons listener:', err);
+  }
+
+  // 6. BANNERS REAL-TIME SYNC FROM CLOUD FIRESTORE
+  try {
+    const bannersCol = collection(db, 'banners');
+    onSnapshot(
+      bannersCol,
+      (snapshot) => {
+        if (snapshot.empty) return;
+        const bannerMap = new Map<string, Banner>(INITIAL_BANNERS.map((b) => [b.id, b]));
+        snapshot.forEach((docSnap) => {
+          const data = docSnap.data() as Partial<Banner> & { isPermanentlyDeleted?: boolean };
+          if (!data) return;
+          if (data.isPermanentlyDeleted) {
+            bannerMap.delete(docSnap.id);
+            return;
+          }
+          if (data.title || data.imageUrl) {
+            const existing = bannerMap.get(docSnap.id);
+            bannerMap.set(docSnap.id, { ...(existing || {}), ...(data as Banner), id: docSnap.id });
+          }
+        });
+        setStored(STORAGE_KEYS.BANNERS, Array.from(bannerMap.values()));
+        notifyStoreUpdated('banners');
+      },
+      (err) => {
+        console.warn('[Firestore] Banners listener warning:', err?.message || err);
+      }
+    );
+  } catch (err) {
+    console.warn('[Firestore] Failed to attach banners listener:', err);
+  }
+
+  // 7. STORE SETTINGS REAL-TIME SYNC FROM CLOUD FIRESTORE
+  try {
+    const settingsDoc = doc(db, 'settings', 'store_config');
+    onSnapshot(
+      settingsDoc,
+      (docSnap) => {
+        if (!docSnap.exists()) return;
+        const data = docSnap.data() as Partial<StoreSettings>;
+        if (data) {
+          setStored(STORAGE_KEYS.SETTINGS, { ...INITIAL_SETTINGS, ...data });
+          notifyStoreUpdated('settings');
+        }
+      },
+      (err) => {
+        console.warn('[Firestore] Settings listener warning:', err?.message || err);
+      }
+    );
+  } catch (err) {
+    console.warn('[Firestore] Failed to attach settings listener:', err);
+  }
+
+  // 8. CUSTOMER QUERIES REAL-TIME SYNC FROM CLOUD FIRESTORE
+  try {
+    const queriesCol = collection(db, 'queries');
+    onSnapshot(
+      queriesCol,
+      (snapshot) => {
+        if (snapshot.empty) return;
+        const remoteQueries: CustomerQuery[] = [];
+        snapshot.forEach((docSnap) => {
+          const data = docSnap.data() as Record<string, unknown>;
+          if (data && (data['name'] || data['message'])) {
+            remoteQueries.push({ id: docSnap.id, ...data } as CustomerQuery);
+          }
+        });
+        if (remoteQueries.length > 0) {
+          const localQueries = getStored<CustomerQuery[]>(STORAGE_KEYS.QUERIES, []);
+          const queryMap = new Map<string, CustomerQuery>();
+          remoteQueries.forEach((q) => queryMap.set(q.id, q));
+          localQueries.forEach((q) => {
+            if (!queryMap.has(q.id)) queryMap.set(q.id, q);
+          });
+          const mergedQueries = Array.from(queryMap.values()).sort(
+            (a, b) => new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime()
+          );
+          setStored(STORAGE_KEYS.QUERIES, mergedQueries);
+          notifyStoreUpdated('queries');
+        }
+      },
+      (err) => {
+        console.warn('[Firestore] Queries listener warning:', err?.message || err);
+      }
+    );
+  } catch (err) {
+    console.warn('[Firestore] Failed to attach queries listener:', err);
+  }
 }
 
 const CATALOG_DATA_VERSION = '2026-11-20-v4';
@@ -258,7 +521,7 @@ export function initStoreData() {
     const cleaned = storedProducts.map((p) => {
       let updated = p;
       const initial = initialMap.get(p.id);
-      if (initial && JSON.stringify(p.grindOptions) !== JSON.stringify(initial.grindOptions)) {
+      if (initial && p.grindOptions === undefined) {
         hasChanged = true;
         updated = { ...updated, grindOptions: initial.grindOptions };
       }
@@ -352,6 +615,21 @@ export function searchProducts(query: string, categoryId?: string): Product[] {
 }
 
 export function saveProduct(product: Product, adminName = 'Admin'): Product {
+  const { product: saved } = upsertProductLocal(product, adminName);
+  void syncFirestoreDoc('products', saved.id, saved);
+  return saved;
+}
+
+export async function saveProductToCloud(
+  product: Product,
+  adminName = 'Admin'
+): Promise<{ product: Product; synced: boolean }> {
+  const { product: saved } = upsertProductLocal(product, adminName);
+  const synced = await syncFirestoreDoc('products', saved.id, saved);
+  return { product: saved, synced };
+}
+
+function upsertProductLocal(product: Product, adminName = 'Admin'): { product: Product } {
   const products = getStored<Product[]>(STORAGE_KEYS.PRODUCTS, INITIAL_PRODUCTS);
   const existingIdx = products.findIndex((p) => p.id === product.id);
   let updated: Product[];
@@ -360,7 +638,7 @@ export function saveProduct(product: Product, adminName = 'Admin'): Product {
   let targetProduct: Product;
   if (existingIdx >= 0) {
     const before = products[existingIdx];
-    targetProduct = { ...product, updatedAt: now };
+    targetProduct = { ...before, ...product, updatedAt: now };
     products[existingIdx] = targetProduct;
     updated = [...products];
     logAuditAction(
@@ -375,7 +653,7 @@ export function saveProduct(product: Product, adminName = 'Admin'): Product {
     targetProduct = {
       ...product,
       id: product.id || `prod-${Date.now()}`,
-      createdAt: now,
+      createdAt: product.createdAt || now,
       updatedAt: now,
     };
     updated = [targetProduct, ...products];
@@ -390,9 +668,8 @@ export function saveProduct(product: Product, adminName = 'Admin'): Product {
   }
 
   setStored(STORAGE_KEYS.PRODUCTS, updated);
-  syncFirestoreDoc('products', targetProduct.id, targetProduct);
   notifyStoreUpdated('products');
-  return targetProduct;
+  return { product: targetProduct };
 }
 
 export function softDeleteProduct(productId: string, adminName = 'Admin'): boolean {
@@ -432,7 +709,7 @@ export function restoreProduct(productId: string, adminName = 'Admin'): boolean 
   target.updatedAt = new Date().toISOString();
 
   setStored(STORAGE_KEYS.PRODUCTS, products);
-  syncFirestoreDoc('products', target.id, target);
+  syncFirestoreDoc('products', target.id, { ...target, isPermanentlyDeleted: false });
 
   logAuditAction(
     adminName,
@@ -452,6 +729,22 @@ export function deleteProduct(productId: string, adminName = 'Admin'): void {
   const target = products.find((p) => p.id === productId);
   const updated = products.filter((p) => p.id !== productId);
   setStored(STORAGE_KEYS.PRODUCTS, updated);
+
+  const isSeedProduct = INITIAL_PRODUCTS.some((p) => p.id === productId);
+  if (isSeedProduct) {
+    const now = new Date().toISOString();
+    syncFirestoreDoc('products', productId, {
+      id: productId,
+      isDeleted: true,
+      isPermanentlyDeleted: true,
+      active: false,
+      deletedAt: now,
+      updatedAt: now,
+    });
+  } else {
+    deleteFirestoreDoc('products', productId);
+  }
+
   if (target) {
     logAuditAction(
       adminName,
@@ -526,7 +819,7 @@ export function toggleProductActive(
   active: boolean,
   adminName = 'Admin'
 ): boolean {
-  const products = getProducts();
+  const products = getStored<Product[]>(STORAGE_KEYS.PRODUCTS, INITIAL_PRODUCTS);
   const product = products.find((p) => p.id === productId);
   if (!product) return false;
   product.active = active;
@@ -541,6 +834,7 @@ export function toggleProductActive(
     undefined,
     { active }
   );
+  notifyStoreUpdated('products');
   return true;
 }
 
@@ -596,7 +890,8 @@ export function saveCategory(category: Category, adminName = 'Admin'): Category 
   }
 
   setStored(STORAGE_KEYS.CATEGORIES, updated);
-  syncFirestoreDoc('categories', category.id, category);
+  syncFirestoreDoc('categories', category.id, { ...category, isPermanentlyDeleted: false });
+  notifyStoreUpdated('categories');
   return category;
 }
 
@@ -605,9 +900,15 @@ export function deleteCategory(categoryId: string, adminName = 'Admin'): void {
   const target = categories.find((c) => c.id === categoryId);
   const updated = categories.filter((c) => c.id !== categoryId);
   setStored(STORAGE_KEYS.CATEGORIES, updated);
+  if (INITIAL_CATEGORIES.some((c) => c.id === categoryId)) {
+    syncFirestoreDoc('categories', categoryId, { id: categoryId, isPermanentlyDeleted: true });
+  } else {
+    deleteFirestoreDoc('categories', categoryId);
+  }
   if (target) {
     logAuditAction(adminName, 'DELETE_CATEGORY', 'Category', categoryId, target as any, undefined);
   }
+  notifyStoreUpdated('categories');
 }
 
 /* ==================== ORDERS ==================== */
@@ -680,7 +981,7 @@ export function updateOrderStatus(
 }
 
 export function decrementStockForOrder(order: Order): boolean {
-  const products = getProducts();
+  const products = getStored<Product[]>(STORAGE_KEYS.PRODUCTS, INITIAL_PRODUCTS);
   let canFulfill = true;
 
   for (const item of order.items) {
@@ -695,17 +996,25 @@ export function decrementStockForOrder(order: Order): boolean {
 
   if (!canFulfill) return false;
 
+  const updatedProducts = new Map<string, Product>();
+  const now = new Date().toISOString();
   for (const item of order.items) {
     const prod = products.find((p) => p.id === item.productId);
     if (prod) {
       const v = prod.variants.find((v) => v.variantId === item.variantId);
       if (v) {
-        v.stock -= item.quantity;
+        v.stock = Math.max(0, v.stock - item.quantity);
+        prod.updatedAt = now;
+        updatedProducts.set(prod.id, prod);
       }
     }
   }
 
   setStored(STORAGE_KEYS.PRODUCTS, products);
+  updatedProducts.forEach((prod) => {
+    syncFirestoreDoc('products', prod.id, prod);
+  });
+  notifyStoreUpdated('products');
   return true;
 }
 
@@ -823,7 +1132,8 @@ export function saveCoupon(coupon: Coupon, adminName = 'Admin'): Coupon {
   }
 
   setStored(STORAGE_KEYS.COUPONS, updated);
-  syncFirestoreDoc('coupons', coupon.id, coupon);
+  syncFirestoreDoc('coupons', coupon.id, { ...coupon, isPermanentlyDeleted: false });
+  notifyStoreUpdated('coupons');
   return coupon;
 }
 
@@ -832,9 +1142,15 @@ export function deleteCoupon(couponId: string, adminName = 'Admin'): void {
   const target = coupons.find((c) => c.id === couponId);
   const updated = coupons.filter((c) => c.id !== couponId);
   setStored(STORAGE_KEYS.COUPONS, updated);
+  if (INITIAL_COUPONS.some((c) => c.id === couponId)) {
+    syncFirestoreDoc('coupons', couponId, { id: couponId, isPermanentlyDeleted: true });
+  } else {
+    deleteFirestoreDoc('coupons', couponId);
+  }
   if (target) {
     logAuditAction(adminName, 'DELETE_COUPON', 'Coupon', couponId, target as any, undefined);
   }
+  notifyStoreUpdated('coupons');
 }
 
 export function validateCoupon(code: string, subtotal: number): { valid: boolean; discountAmount: number; message: string } {
@@ -898,7 +1214,8 @@ export function saveBanner(banner: Banner, adminName = 'Admin'): Banner {
   }
 
   setStored(STORAGE_KEYS.BANNERS, updated);
-  syncFirestoreDoc('banners', banner.id, banner);
+  syncFirestoreDoc('banners', banner.id, { ...banner, isPermanentlyDeleted: false });
+  notifyStoreUpdated('banners');
   return banner;
 }
 
@@ -907,9 +1224,15 @@ export function deleteBanner(bannerId: string, adminName = 'Admin'): void {
   const target = banners.find((b) => b.id === bannerId);
   const updated = banners.filter((b) => b.id !== bannerId);
   setStored(STORAGE_KEYS.BANNERS, updated);
+  if (INITIAL_BANNERS.some((b) => b.id === bannerId)) {
+    syncFirestoreDoc('banners', bannerId, { id: bannerId, isPermanentlyDeleted: true });
+  } else {
+    deleteFirestoreDoc('banners', bannerId);
+  }
   if (target) {
     logAuditAction(adminName, 'DELETE_BANNER', 'Banner', bannerId, target as any, undefined);
   }
+  notifyStoreUpdated('banners');
 }
 
 /* ==================== STORE SETTINGS ==================== */
@@ -923,6 +1246,7 @@ export function saveStoreSettings(settings: StoreSettings, adminName = 'Admin'):
   setStored(STORAGE_KEYS.SETTINGS, settings);
   syncFirestoreDoc('settings', 'store_config', settings);
   logAuditAction(adminName, 'UPDATE_SETTINGS', 'StoreSettings', 'store_config', before as any, settings as any);
+  notifyStoreUpdated('settings');
   return settings;
 }
 

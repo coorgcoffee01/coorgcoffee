@@ -141,11 +141,12 @@ export const FeaturedCollection: React.FC = () => {
   const [allProducts, setAllProducts] = useState(() => getProducts().filter((p) => p.active));
   const { addItem } = useCart();
 
-  // Real-time synchronization with inventory & admin updates
+  // Real-time synchronization with inventory & admin updates from Cloud Firestore
   React.useEffect(() => {
     const handleStoreUpdate = () => {
       setAllProducts(getProducts().filter((p) => p.active));
     };
+    handleStoreUpdate();
     window.addEventListener('coorg_store_updated', handleStoreUpdate);
     window.addEventListener('storage', handleStoreUpdate);
     return () => {
@@ -203,7 +204,7 @@ export const FeaturedCollection: React.FC = () => {
                 activeTab === 'all' ? 'bg-black/20 text-black' : 'bg-muted text-muted-foreground'
               }`}
             >
-              10 Roasts
+              {allProducts.length} Items
             </span>
           </button>
 
@@ -308,7 +309,17 @@ export const FeaturedCollection: React.FC = () => {
                                 ? 'INCLUDED FLAVOURS'
                                 : 'INCLUDED ROASTS'} ({catProducts.length})
                           </span>
-                          <span className="text-[#C89B3C] font-bold">FROM ₹{IS_TEST_PRICE_MODE ? 1 : cat.startingPrice}</span>
+                          <span className="text-[#C89B3C] font-bold">
+                            FROM ₹
+                            {IS_TEST_PRICE_MODE
+                              ? 1
+                              : (() => {
+                                  const prices = catProducts
+                                    .flatMap((p) => p.variants.map((v) => v.salePrice || v.price))
+                                    .filter((n) => typeof n === 'number' && n > 0);
+                                  return prices.length > 0 ? Math.min(...prices) : cat.startingPrice;
+                                })()}
+                          </span>
                         </div>
 
                         <div className="space-y-1.5">

@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import { createFileRoute } from '@tanstack/react-router';
 import { Settings, Save, CheckCircle2, Shield, DollarSign, Bell, Truck, Smartphone, Send, ExternalLink } from 'lucide-react';
 import { AdminLayout } from '../../components/admin/AdminLayout';
@@ -17,6 +17,19 @@ function AdminSettingsPage() {
   const [savedSuccess, setSavedSuccess] = useState(false);
   const [testAlertSending, setTestAlertSending] = useState(false);
   const [testAlertFeedback, setTestAlertFeedback] = useState<string | null>(null);
+
+  useEffect(() => {
+    const onStoreUpdate = (e?: Event) => {
+      const detail = (e as CustomEvent | undefined)?.detail;
+      if (!detail || detail.type === 'settings') {
+        setSettings(getStoreSettings());
+      }
+    };
+    window.addEventListener('coorg_store_updated', onStoreUpdate);
+    return () => {
+      window.removeEventListener('coorg_store_updated', onStoreUpdate);
+    };
+  }, []);
 
   const handleSendTestOrderAlert = async () => {
     setTestAlertSending(true);

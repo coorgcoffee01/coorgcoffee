@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import { Link } from '@tanstack/react-router';
 import { Search, X, ArrowRight } from 'lucide-react';
 import { searchProducts } from '../../lib/services/store-service';
@@ -10,6 +10,17 @@ interface SearchModalProps {
 
 export const SearchModal: React.FC<SearchModalProps> = ({ isOpen, onClose }) => {
   const [query, setQuery] = useState('');
+  const [, setSyncTick] = useState(0);
+
+  useEffect(() => {
+    const onUpdate = () => setSyncTick((t) => t + 1);
+    window.addEventListener('coorg_store_updated', onUpdate);
+    window.addEventListener('storage', onUpdate);
+    return () => {
+      window.removeEventListener('coorg_store_updated', onUpdate);
+      window.removeEventListener('storage', onUpdate);
+    };
+  }, []);
 
   if (!isOpen) return null;
 

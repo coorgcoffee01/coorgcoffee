@@ -9,9 +9,10 @@ import {
   Scripts,
   useLocation,
 } from '@tanstack/react-router';
-import { useState, type ReactNode } from 'react';
+import { useEffect, useState, type ReactNode } from 'react';
 
 import appCss from '../styles.css?url';
+import { initStoreData } from '../lib/services/store-service';
 import { ThemeProvider } from '../context/ThemeContext';
 import { CartProvider } from '../context/CartContext';
 import { AuthProvider } from '../context/AuthContext';
@@ -300,6 +301,11 @@ function RootComponent() {
   const location = useLocation();
   const isLoading = useRouterState({ select: (s) => s.isLoading });
   const [isSearchOpen, setIsSearchOpen] = useState(false);
+
+  // Start real-time Cloud Firestore catalog, orders & reviews sync on mount
+  useEffect(() => {
+    initStoreData();
+  }, []);
 
   const isAdminRoute = location.pathname.startsWith('/admin');
 

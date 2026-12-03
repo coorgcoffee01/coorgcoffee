@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import { createFileRoute } from '@tanstack/react-router';
 import { Tags, Plus, Edit2, Trash2, X, Save, Layers } from 'lucide-react';
 import { AdminLayout } from '../../components/admin/AdminLayout';
@@ -13,12 +13,25 @@ export const Route = createFileRoute('/admin/categories')({
 function AdminCategoriesPage() {
   const { admin } = useAuth();
   const [categories, setCategories] = useState(getCategories());
-  const [products] = useState(getProducts());
+  const [products, setProducts] = useState(getProducts());
 
   const [editingCategory, setEditingCategory] = useState<Partial<Category> | null>(null);
   const [isModalOpen, setIsModalOpen] = useState(false);
 
-  const refreshCategories = () => setCategories(getCategories());
+  const refreshCategories = () => {
+    setCategories(getCategories());
+    setProducts(getProducts());
+  };
+
+  useEffect(() => {
+    refreshCategories();
+    window.addEventListener('coorg_store_updated', refreshCategories);
+    window.addEventListener('storage', refreshCategories);
+    return () => {
+      window.removeEventListener('coorg_store_updated', refreshCategories);
+      window.removeEventListener('storage', refreshCategories);
+    };
+  }, []);
 
   const handleOpenAddModal = () => {
     setEditingCategory({

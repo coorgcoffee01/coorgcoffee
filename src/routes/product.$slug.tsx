@@ -1,7 +1,8 @@
 import { useState, useEffect, useRef } from 'react';
 import { createFileRoute, useNavigate, Link } from '@tanstack/react-router';
 import { Star, ShieldCheck, Truck, Plus, Minus, Heart, Share2, Check, CheckCircle, ArrowRight, ChevronLeft, ChevronRight } from 'lucide-react';
-import { getProductBySlug, getReviews, addReview } from '../lib/services/store-service';
+import { getProductBySlug, getReviews, addReview, hasProductsSyncedFromCloud } from '../lib/services/store-service';
+import { CoffeeLoader } from '../components/common/CoffeeLoader';
 import { useCart } from '../context/CartContext';
 import { useAuth } from '../context/AuthContext';
 import { ProductVariant } from '../lib/types';
@@ -14,23 +15,29 @@ function ProductDetailPage() {
   const { slug } = Route.useParams();
   const navigate = useNavigate();
   const [product, setProduct] = useState(() => getProductBySlug(slug));
+  const [cloudSynced, setCloudSynced] = useState(() => hasProductsSyncedFromCloud());
   const [reviews, setReviews] = useState(() => {
     const p = getProductBySlug(slug);
     return p ? getReviews(p.id) : [];
   });
 
-  // Real-time synchronization with store & inventory events
+  // Real-time synchronization with store & inventory events (including Cloud Firestore updates)
   useEffect(() => {
     const handleStoreUpdate = () => {
       const p = getProductBySlug(slug);
       setProduct(p);
+      setCloudSynced(hasProductsSyncedFromCloud());
       if (p) {
         setReviews(getReviews(p.id));
       }
     };
+    handleStoreUpdate();
+    // Safety timeout in case client is offline
+    const offlineTimer = window.setTimeout(() => setCloudSynced(true), 2500);
     window.addEventListener('coorg_store_updated', handleStoreUpdate);
     window.addEventListener('storage', handleStoreUpdate);
     return () => {
+      window.clearTimeout(offlineTimer);
       window.removeEventListener('coorg_store_updated', handleStoreUpdate);
       window.removeEventListener('storage', handleStoreUpdate);
     };
@@ -39,50 +46,38 @@ function ProductDetailPage() {
   const { addItem } = useCart();
   const { wishlist, toggleWishlist } = useAuth();
 
-  if (!product || !product.variants || product.variants.length === 0) {
-    return (
-      <div className="min-h-screen bg-background text-foreground flex items-center justify-center p-4">
-        <div className="text-center space-y-4 max-w-md">
-          <h1 className="font-display text-4xl text-foreground">COFFEE NOT FOUND</h1>
-          <p className="text-sm text-muted-foreground">
-            The requested product slug does not exist in our estate inventory.
-          </p>
-          <Link
-            to="/shop"
-            className="inline-flex items-center px-6 py-3 rounded-full bg-[#C89B3C] text-black font-bold text-xs uppercase tracking-wider hover:bg-[#b08732]"
-          >
-            Return to Shop
-          </Link>
-        </div>
-      </div>
-    );
-  }
-
-  const firstVariant: ProductVariant = product.variants[0]!;
+  const firstVariant: ProductVariant | undefined = product?.variants?.[0];
+  const images = product?.images && product.images.length > 0 ? product.images : [''];
 
   const [activeImageIndex, setActiveImageIndex] = useState(0);
   const touchStartX = useRef<number | null>(null);
-  const [selectedVariantId, setSelectedVariantId] = useState(firstVariant.variantId);
+  const [selectedVariantId, setSelectedVariantId] = useState(firstVariant?.variantId || '');
   const [selectedGrind, setSelectedGrind] = useState(
-    product.grindOptions && product.grindOptions.length > 0 ? product.grindOptions[0] : ''
+    product?.grindOptions && product.grindOptions.length > 0 ? product.grindOptions[0]! : ''
   );
   const [selectedRoast, setSelectedRoast] = useState(
-    product.roastOptions && product.roastOptions.length > 0 ? product.roastOptions[0] : product.roastLevel
+    product?.roastOptions && product.roastOptions.length > 0
+      ? product.roastOptions[0]!
+      : product?.roastLevel || ''
   );
   const [quantity, setQuantity] = useState(1);
   const [copied, setCopied] = useState(false);
 
-  const images = product.images && product.images.length > 0 ? product.images : [''];
-  const safeImageIndex = activeImageIndex < images.length ? activeImageIndex : 0;
-  const currentImage = images[safeImageIndex] || '';
+  const [reviewName, setReviewName] = useState('');
+  const [reviewRating, setReviewRating] = useState(5);
+  const [reviewComment, setReviewComment] = useState('');
+  const [reviewSubmitted, setReviewSubmitted] = useState(false);
 
   useEffect(() => {
+    if (!product || !firstVariant) return;
     setActiveImageIndex(0);
     setSelectedVariantId(firstVariant.variantId);
     setSelectedGrind(product.grindOptions && product.grindOptions.length > 0 ? product.grindOptions[0]! : '');
-    setSelectedRoast(product.roastOptions && product.roastOptions.length > 0 ? product.roastOptions[0]! : product.roastLevel);
+    setSelectedRoast(
+      product.roastOptions && product.roastOptions.length > 0 ? product.roastOptions[0]! : product.roastLevel
+    );
     setQuantity(1);
-  }, [slug, product.id]);
+  }, [slug, product?.id]);
 
   const handlePrevImage = () => {
     setActiveImageIndex((prev) => (prev - 1 + images.length) % images.length);
@@ -103,10 +98,31 @@ function ProductDetailPage() {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [images.length]);
 
-  const [reviewName, setReviewName] = useState('');
-  const [reviewRating, setReviewRating] = useState(5);
-  const [reviewComment, setReviewComment] = useState('');
-  const [reviewSubmitted, setReviewSubmitted] = useState(false);
+  if (!product && !cloudSynced) {
+    return <CoffeeLoader fullScreen message="Loading estate product..." />;
+  }
+
+  if (!product || !firstVariant || product.variants.length === 0) {
+    return (
+      <div className="min-h-screen bg-background text-foreground flex items-center justify-center p-4">
+        <div className="text-center space-y-4 max-w-md">
+          <h1 className="font-display text-4xl text-foreground">PRODUCT NOT FOUND</h1>
+          <p className="text-sm text-muted-foreground">
+            The requested product does not exist in our estate inventory.
+          </p>
+          <Link
+            to="/shop"
+            className="inline-flex items-center px-6 py-3 rounded-full bg-[#C89B3C] text-black font-bold text-xs uppercase tracking-wider hover:bg-[#b08732]"
+          >
+            Return to Shop
+          </Link>
+        </div>
+      </div>
+    );
+  }
+
+  const safeImageIndex = activeImageIndex < images.length ? activeImageIndex : 0;
+  const currentImage = images[safeImageIndex] || '';
 
   const selectedVariant: ProductVariant =
     product.variants.find((v) => v.variantId === selectedVariantId) || firstVariant;

@@ -277,7 +277,7 @@ function ProductCard({ product }: { product: Product }) {
 }
 
 function ShopPage() {
-  const categories = getCategories();
+  const [categories, setCategories] = useState(() => getCategories());
   const location = useLocation();
 
   const getInitialCategory = () => {
@@ -316,11 +316,13 @@ function ShopPage() {
     setSearchQuery(nextQ);
   }, [location.search]);
 
-  // Real-time synchronization with inventory & admin updates
+  // Real-time synchronization with inventory & admin updates from Cloud Firestore
   useEffect(() => {
     const handleStoreUpdate = () => {
       setAllProducts(getProducts().filter((p) => p.active));
+      setCategories(getCategories());
     };
+    handleStoreUpdate();
     window.addEventListener('coorg_store_updated', handleStoreUpdate);
     window.addEventListener('storage', handleStoreUpdate);
     return () => {
@@ -366,8 +368,16 @@ function ShopPage() {
     }
   }
 
-  // Grouped sections for the "All Products" curated view
-  const activeCategories = ['cat-beans', 'cat-powder', 'cat-filter', 'cat-chocolates', 'cat-wines'];
+  // Grouped sections for the "All Products" curated view (plus any custom categories added in Admin)
+  const builtInOrder = ['cat-beans', 'cat-powder', 'cat-filter', 'cat-chocolates', 'cat-wines'];
+  const extraCatIds = Array.from(
+    new Set(
+      allProducts
+        .map((p) => p.categoryId)
+        .filter((id) => id && !builtInOrder.includes(id))
+    )
+  );
+  const activeCategories = [...builtInOrder, ...extraCatIds];
 
   return (
     <div className="min-h-screen bg-background text-foreground py-10 px-4 md:px-8 transition-colors">
@@ -470,9 +480,16 @@ function ShopPage() {
           // Grouped Categorized View
           <div className="space-y-16">
             {activeCategories.map((catId) => {
-              const meta = CATEGORY_META[catId];
               const sectionProducts = allProducts.filter((p) => p.categoryId === catId);
-              if (!meta || sectionProducts.length === 0) return null;
+              if (sectionProducts.length === 0) return null;
+              const catRecord = categories.find((c) => c.id === catId);
+              const meta: CategoryMeta = CATEGORY_META[catId] || {
+                id: catId,
+                name: catRecord?.name || sectionProducts[0]?.categoryName || 'Estate Collection',
+                sectionTitle: catRecord?.name || sectionProducts[0]?.categoryName || 'Estate Collection',
+                badge: `${sectionProducts.length} Varieties • Estate Collection`,
+                tagline: catRecord?.description || 'Authentic handcrafted products direct from Coorg estates.',
+              };
 
               return (
                 <section key={catId} className="space-y-6 scroll-mt-24" id={catId}>

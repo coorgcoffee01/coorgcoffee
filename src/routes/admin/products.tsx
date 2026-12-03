@@ -23,12 +23,14 @@ import {
   getProducts,
   getAllProducts,
   getCategories,
-  saveProduct,
+  saveProductToCloud,
   deleteProduct,
   softDeleteProduct,
   restoreProduct,
   updateVariantStock,
 } from '../../lib/services/store-service';
+import { storage } from '../../lib/firebase/config';
+import { ref as storageRef, uploadBytes, getDownloadURL } from 'firebase/storage';
 import { Product, ProductVariant } from '../../lib/types';
 import { useAuth } from '../../context/AuthContext';
 import { newsletterService } from '../../lib/services/newsletter-service';
@@ -43,11 +45,13 @@ export const Route = createFileRoute('/admin/products')({
 function AdminProductsPage() {
   const { admin } = useAuth();
   const [products, setProducts] = useState(getAllProducts());
-  const [categories] = useState(getCategories());
+  const [categories, setCategories] = useState(getCategories());
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedCategory, setSelectedCategory] = useState('all');
   const [stockFilter, setStockFilter] = useState<'all' | 'instock' | 'outofstock' | 'archived'>('all');
   const [notifyEmailSubscribers, setNotifyEmailSubscribers] = useState(true);
+  const [isUploadingImage, setIsUploadingImage] = useState(false);
+  const [isSavingProduct, setIsSavingProduct] = useState(false);
 
   // Selection & Bulk Actions
   const [selectedProductIds, setSelectedProductIds] = useState<string[]>([]);
@@ -60,11 +64,15 @@ function AdminProductsPage() {
   const [editingProduct, setEditingProduct] = useState<Partial<Product> | null>(null);
   const [isModalOpen, setIsModalOpen] = useState(false);
 
-  const refreshProducts = () => setProducts(getAllProducts());
+  const refreshProducts = () => {
+    setProducts(getAllProducts());
+    setCategories(getCategories());
+  };
 
-  // Real-time synchronization
+  // Real-time synchronization with Cloud Firestore
   useEffect(() => {
     const onStoreUpdate = () => refreshProducts();
+    onStoreUpdate();
     window.addEventListener('coorg_store_updated', onStoreUpdate);
     window.addEventListener('storage', onStoreUpdate);
     return () => {
@@ -292,9 +300,9 @@ function AdminProductsPage() {
       description: '',
       roastLevel: 'Medium',
       grindOptions: ['South Indian Filter Grind', 'Traditional Drip Grind', 'Whole Beans'],
-      categoryId: categories[1]?.id || 'cat-arabica',
-      categoryName: categories[1]?.name || 'Arabica Specials',
-      images: ['https://images.unsplash.com/photo-1559056199-641a0ac8b55e?auto=format&fit=crop&w=800&q=80'],
+      categoryId: categories[1]?.id || 'cat-beans',
+      categoryName: categories[1]?.name || 'AA Grade Beans (Medium & Dark Roast)',
+      images: ['/products/blend-roasted-beans.jpg'],
       ratingAvg: 5.0,
       ratingCount: 1,
       featured: true,
@@ -310,6 +318,7 @@ function AdminProductsPage() {
           salePrice: null,
           stock: 50,
           active: true,
+          deliveryFee: 70,
         },
         {
           variantId: `var-${Date.now()}-500`,
@@ -317,9 +326,10 @@ function AdminProductsPage() {
           label: '500g Pack',
           sku: `CC-PRD-500`,
           price: 650,
-          salePrice: 600,
+          salePrice: null,
           stock: 30,
           active: true,
+          deliveryFee: 70,
         },
       ],
     });
@@ -331,93 +341,176 @@ function AdminProductsPage() {
     setIsModalOpen(true);
   };
 
-  const handleSaveProductForm = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!editingProduct || !editingProduct.name) return;
-
-    const isNew = !editingProduct.id;
-    const slug =
-      editingProduct.slug ||
-      editingProduct.name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/(^-|-$)/g, '');
-
-    const cat = categories.find((c) => c.id === editingProduct.categoryId);
-    const editDept = getProductDepartment({
-      categoryId: editingProduct.categoryId,
-      categoryName: cat?.name,
-      roastLevel: editingProduct.roastLevel,
+  const compressAndUploadImage = async (file: File): Promise<string> => {
+    const dataUrl = await new Promise<string>((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(String(reader.result || ''));
+      reader.onerror = () => reject(new Error('Failed to read image file'));
+      reader.readAsDataURL(file);
     });
-    const defaultRoastLevel =
-      editDept === 'chocolate'
-        ? 'Artisanal Chocolate'
-        : editDept === 'wine'
-        ? 'Artisanal Wine'
-        : 'Medium';
 
-    const productToSave: Product = {
-      id: editingProduct.id || `prod-${Date.now()}`,
-      name: editingProduct.name,
-      slug,
-      tagline:
-        editingProduct.tagline ||
-        (editDept === 'chocolate'
-          ? 'Handcrafted Coorg Artisanal Chocolate'
-          : editDept === 'wine'
-          ? 'Authentic Kodagu Homemade Fruit Wine'
-          : 'Artisan Roasted Coorg Blend'),
-      description: editingProduct.description || '',
-      roastLevel: editingProduct.roastLevel || defaultRoastLevel,
-      grindOptions: editDept === 'coffee' ? (editingProduct.grindOptions || []) : [],
-      categoryId: editingProduct.categoryId || 'cat-beans',
-      categoryName: cat ? cat.name : 'AA Grade Beans',
-      images:
-        editingProduct.images && editingProduct.images.length > 0
-          ? editingProduct.images
-          : [
-              editDept === 'chocolate'
-                ? '/images/home-artisanal-chocolates.jpg'
-                : editDept === 'wine'
-                ? '/images/home-fruit-wines.jpg'
-                : '/products/blend-roasted-beans.jpg',
-            ],
-      ratingAvg: editingProduct.ratingAvg || 5.0,
-      ratingCount: editingProduct.ratingCount || 1,
-      featured: Boolean(editingProduct.featured),
-      accentColor: editingProduct.accentColor || 'amber',
-      active: editingProduct.active !== undefined ? editingProduct.active : true,
-      variants: editingProduct.variants || [],
-      createdAt: editingProduct.createdAt || new Date().toISOString(),
-      updatedAt: new Date().toISOString(),
-    };
+    const compressed = await new Promise<{ blob: Blob; dataUrl: string }>((resolve, reject) => {
+      const img = new Image();
+      img.onload = () => {
+        const maxDim = 900;
+        let { width, height } = img;
+        if (width > maxDim || height > maxDim) {
+          const scale = maxDim / Math.max(width, height);
+          width = Math.round(width * scale);
+          height = Math.round(height * scale);
+        }
+        const canvas = document.createElement('canvas');
+        canvas.width = width;
+        canvas.height = height;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) {
+          reject(new Error('Canvas unavailable'));
+          return;
+        }
+        ctx.drawImage(img, 0, 0, width, height);
+        const compressedDataUrl = canvas.toDataURL('image/jpeg', 0.82);
+        canvas.toBlob(
+          (blob) => {
+            if (blob) resolve({ blob, dataUrl: compressedDataUrl });
+            else reject(new Error('Failed to encode image'));
+          },
+          'image/jpeg',
+          0.82
+        );
+      };
+      img.onerror = () => reject(new Error('Invalid image file'));
+      img.src = dataUrl;
+    });
 
-    saveProduct(productToSave, admin?.name);
-
-    if (notifyEmailSubscribers) {
+    if (storage) {
       try {
-        const mainVar = productToSave.variants[0];
-        const res = await newsletterService.notifySubscribers({
-          templateType: isNew ? 'new_product_launch' : 'price_drop_alert',
-          subject: isNew
-            ? `New Release: ${productToSave.name} has arrived!`
-            : `Special Alert: ${productToSave.name} updated offer!`,
-          title: isNew ? `New Release: ${productToSave.name}` : `Offer Update: ${productToSave.name}`,
-          message: productToSave.tagline || productToSave.description,
-          productName: productToSave.name,
-          productImage: productToSave.images[0] || '',
-          newPrice: (mainVar?.salePrice || mainVar?.price) ?? 0,
-          ctaText: 'SHOP NOW',
-          ctaUrl: `https://coorgcoffees.in/product/${productToSave.slug}`,
-        });
-        toast.success(`Saved product & emailed ${res.sent} active subscriber(s)!`);
+        const safeName = file.name.replace(/[^a-zA-Z0-9._-]/g, '_').replace(/\.[^.]+$/, '');
+        const imgRef = storageRef(storage, `products/${Date.now()}-${safeName}.jpg`);
+        await uploadBytes(imgRef, compressed.blob, { contentType: 'image/jpeg' });
+        const downloadUrl = await getDownloadURL(imgRef);
+        return downloadUrl;
       } catch (err) {
-        console.warn('Notification broadcast error:', err);
+        console.warn('[Storage] Upload fallback to compressed inline JPEG:', err);
       }
-    } else {
-      toast.success('Product saved successfully.');
     }
 
-    setIsModalOpen(false);
-    setEditingProduct(null);
-    refreshProducts();
+    return compressed.dataUrl;
+  };
+
+  const handleSaveProductForm = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editingProduct || !editingProduct.name || isSavingProduct) return;
+
+    setIsSavingProduct(true);
+    try {
+      const isNew = !editingProduct.id;
+      const existingProduct = !isNew ? products.find((p) => p.id === editingProduct.id) : undefined;
+      const slug =
+        editingProduct.slug ||
+        editingProduct.name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/(^-|-$)/g, '');
+
+      const cat = categories.find((c) => c.id === editingProduct.categoryId);
+      const editDept = getProductDepartment({
+        categoryId: editingProduct.categoryId,
+        categoryName: cat?.name,
+        roastLevel: editingProduct.roastLevel,
+      });
+      const defaultRoastLevel =
+        editDept === 'chocolate'
+          ? 'Artisanal Chocolate'
+          : editDept === 'wine'
+          ? 'Artisanal Wine'
+          : 'Medium';
+
+      const productId = editingProduct.id || `prod-${Date.now()}`;
+      const descriptionChanged = existingProduct && editingProduct.description !== existingProduct.description;
+      const cleanedVariants = (editingProduct.variants || []).map((v) => ({
+        ...v,
+        productId,
+        price: Number(v.price) || 0,
+        salePrice:
+          v.salePrice !== null && v.salePrice !== undefined && Number(v.salePrice) > 0
+            ? Number(v.salePrice)
+            : null,
+        deliveryFee: v.deliveryFee !== undefined ? Number(v.deliveryFee) : 70,
+      }));
+
+      const productToSave: Product = {
+        ...(existingProduct || {}),
+        ...(editingProduct as Product),
+        id: productId,
+        name: editingProduct.name.trim(),
+        slug,
+        tagline:
+          editingProduct.tagline ||
+          (editDept === 'chocolate'
+            ? 'Handcrafted Coorg Artisanal Chocolate'
+            : editDept === 'wine'
+            ? 'Authentic Kodagu Homemade Fruit Wine'
+            : 'Artisan Roasted Coorg Blend'),
+        description: editingProduct.description || '',
+        shortDescription: descriptionChanged
+          ? editingProduct.description || ''
+          : editingProduct.shortDescription || editingProduct.description || '',
+        roastLevel: editingProduct.roastLevel || defaultRoastLevel,
+        grindOptions: editDept === 'coffee' ? (editingProduct.grindOptions || []) : [],
+        categoryId: editingProduct.categoryId || 'cat-beans',
+        categoryName: cat ? cat.name : existingProduct?.categoryName || 'AA Grade Beans',
+        images:
+          editingProduct.images && editingProduct.images.length > 0
+            ? editingProduct.images
+            : [
+                editDept === 'chocolate'
+                  ? '/images/home-artisanal-chocolates.jpg'
+                  : editDept === 'wine'
+                  ? '/images/home-fruit-wines.jpg'
+                  : '/products/blend-roasted-beans.jpg',
+              ],
+        ratingAvg: editingProduct.ratingAvg || 5.0,
+        ratingCount: editingProduct.ratingCount || 1,
+        featured: Boolean(editingProduct.featured),
+        accentColor: editingProduct.accentColor || 'amber',
+        active: editingProduct.active !== undefined ? editingProduct.active : true,
+        variants: cleanedVariants,
+        createdAt: editingProduct.createdAt || new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+      };
+
+      const { synced } = await saveProductToCloud(productToSave, admin?.name);
+
+      if (!synced) {
+        toast.warning('Saved locally, but Cloud Firestore sync failed. Check your internet connection or image size.');
+      } else if (notifyEmailSubscribers) {
+        try {
+          const mainVar = productToSave.variants[0];
+          const res = await newsletterService.notifySubscribers({
+            templateType: isNew ? 'new_product_launch' : 'price_drop_alert',
+            subject: isNew
+              ? `New Release: ${productToSave.name} has arrived!`
+              : `Special Alert: ${productToSave.name} updated offer!`,
+            title: isNew ? `New Release: ${productToSave.name}` : `Offer Update: ${productToSave.name}`,
+            message: productToSave.tagline || productToSave.description,
+            productName: productToSave.name,
+            productImage: productToSave.images[0] || '',
+            newPrice: (mainVar?.salePrice || mainVar?.price) ?? 0,
+            ctaText: 'SHOP NOW',
+            ctaUrl: `https://coorgcoffees.in/product/${productToSave.slug}`,
+          });
+          toast.success(`Saved & synced live to website! Emailed ${res.sent} active subscriber(s).`);
+        } catch (err) {
+          console.warn('Notification broadcast error:', err);
+          toast.success('Product saved & synced live to website!');
+        }
+      } else {
+        toast.success('Product saved & synced live to website!');
+      }
+
+      setIsModalOpen(false);
+      setEditingProduct(null);
+      refreshProducts();
+    } finally {
+      setIsSavingProduct(false);
+    }
   };
 
   const activeProducts = products.filter((p) => !p.isDeleted);
@@ -1046,6 +1139,14 @@ function AdminProductsPage() {
                   </button>
                 </div>
                 <div className="space-y-2">
+                  <div className="grid grid-cols-12 gap-2 px-2.5 text-[10px] font-bold uppercase tracking-wider text-gray-400">
+                    <span className="col-span-3">Pack Label</span>
+                    <span className="col-span-2">SKU</span>
+                    <span className="col-span-2">MRP (₹)</span>
+                    <span className="col-span-2">Sale (₹)</span>
+                    <span className="col-span-2">Ship (₹)</span>
+                    <span className="col-span-1" />
+                  </div>
                   {(editingProduct.variants || []).map((v, vIdx) => (
                     <div
                       key={v.variantId || vIdx}
@@ -1060,7 +1161,7 @@ function AdminProductsPage() {
                           setEditingProduct({ ...editingProduct, variants: next });
                         }}
                         placeholder="Label (e.g. 250g Tub)"
-                        className="col-span-4 px-2 py-1.5 rounded-lg bg-[#1C1612] border border-[#3D3025] text-white text-xs focus:outline-none focus:border-[#C89B3C]"
+                        className="col-span-3 px-2 py-1.5 rounded-lg bg-[#1C1612] border border-[#3D3025] text-white text-xs focus:outline-none focus:border-[#C89B3C]"
                       />
                       <input
                         type="text"
@@ -1071,7 +1172,7 @@ function AdminProductsPage() {
                           setEditingProduct({ ...editingProduct, variants: next });
                         }}
                         placeholder="SKU"
-                        className="col-span-3 px-2 py-1.5 rounded-lg bg-[#1C1612] border border-[#3D3025] text-gray-300 font-mono text-[11px] focus:outline-none focus:border-[#C89B3C]"
+                        className="col-span-2 px-2 py-1.5 rounded-lg bg-[#1C1612] border border-[#3D3025] text-gray-300 font-mono text-[11px] focus:outline-none focus:border-[#C89B3C]"
                       />
                       <input
                         type="number"
@@ -1085,6 +1186,20 @@ function AdminProductsPage() {
                         placeholder="MRP ₹"
                         title="MRP (₹)"
                         className="col-span-2 px-2 py-1.5 rounded-lg bg-[#1C1612] border border-[#3D3025] text-[#C89B3C] font-bold text-xs focus:outline-none focus:border-[#C89B3C]"
+                      />
+                      <input
+                        type="number"
+                        min={0}
+                        value={v.salePrice ?? ''}
+                        onChange={(e) => {
+                          const raw = e.target.value.trim();
+                          const next = [...(editingProduct.variants || [])];
+                          next[vIdx] = { ...v, salePrice: raw ? Number(raw) : null };
+                          setEditingProduct({ ...editingProduct, variants: next });
+                        }}
+                        placeholder="Optional"
+                        title="Optional Sale Price (₹)"
+                        className="col-span-2 px-2 py-1.5 rounded-lg bg-[#1C1612] border border-[#3D3025] text-emerald-400 font-bold text-xs focus:outline-none focus:border-[#C89B3C]"
                       />
                       <input
                         type="number"
@@ -1139,23 +1254,28 @@ function AdminProductsPage() {
                   {/* File Upload Input */}
                   <label className="flex items-center justify-center space-x-2 p-3 rounded-xl bg-[#241D17] border border-dashed border-[#C89B3C]/50 hover:bg-[#2E251E] cursor-pointer transition-colors text-center text-xs text-[#C89B3C] font-bold">
                     <ImageIcon className="w-4 h-4" />
-                    <span>Upload Image File</span>
+                    <span>{isUploadingImage ? 'Uploading Image...' : 'Upload Image File'}</span>
                     <input
                       type="file"
                       accept="image/*"
+                      disabled={isUploadingImage}
                       className="hidden"
-                      onChange={(e) => {
+                      onChange={async (e) => {
                         const file = e.target.files?.[0];
-                        if (file) {
-                          const reader = new FileReader();
-                          reader.onload = (event) => {
-                            const result = event.target?.result as string;
-                            if (result) {
-                              const current = editingProduct.images || [];
-                              setEditingProduct({ ...editingProduct, images: [result, ...current] });
-                            }
-                          };
-                          reader.readAsDataURL(file);
+                        e.target.value = '';
+                        if (!file) return;
+                        setIsUploadingImage(true);
+                        try {
+                          const uploadedUrl = await compressAndUploadImage(file);
+                          setEditingProduct((prev) =>
+                            prev ? { ...prev, images: [uploadedUrl, ...(prev.images || [])] } : prev
+                          );
+                          toast.success('Image uploaded & optimized!');
+                        } catch (err) {
+                          console.error('Image upload failed:', err);
+                          toast.error('Could not process image file. Please try another JPG/PNG.');
+                        } finally {
+                          setIsUploadingImage(false);
                         }
                       }}
                     />
@@ -1298,10 +1418,11 @@ function AdminProductsPage() {
                 </button>
                 <button
                   type="submit"
-                  className="px-5 py-2 rounded-xl bg-[#C89B3C] text-black font-bold flex items-center space-x-1.5"
+                  disabled={isSavingProduct || isUploadingImage}
+                  className="px-5 py-2 rounded-xl bg-[#C89B3C] text-black font-bold flex items-center space-x-1.5 disabled:opacity-50 cursor-pointer"
                 >
                   <Save className="w-4 h-4" />
-                  <span>Save Product</span>
+                  <span>{isSavingProduct ? 'Saving & Syncing...' : 'Save Product'}</span>
                 </button>
               </div>
             </form>

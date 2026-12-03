@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import { createFileRoute } from '@tanstack/react-router';
 import { Ticket, Plus, Trash2, Edit2, X, Save, CheckCircle, AlertCircle } from 'lucide-react';
 import { AdminLayout } from '../../components/admin/AdminLayout';
@@ -23,6 +23,16 @@ function AdminCouponsPage() {
   const [testResult, setTestResult] = useState<any>(null);
 
   const refreshCoupons = () => setCoupons(getCoupons());
+
+  useEffect(() => {
+    refreshCoupons();
+    window.addEventListener('coorg_store_updated', refreshCoupons);
+    window.addEventListener('storage', refreshCoupons);
+    return () => {
+      window.removeEventListener('coorg_store_updated', refreshCoupons);
+      window.removeEventListener('storage', refreshCoupons);
+    };
+  }, []);
 
   const handleOpenAddModal = () => {
     setEditingCoupon({
