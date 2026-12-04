@@ -95,17 +95,29 @@ async function deleteFirestoreDoc(collectionName: string, docId: string): Promis
   }
 }
 
+function isRemovedGeneratedSlide(img: string): boolean {
+  return (
+    /^\/products\/chocolates\/.+-(open|detail)\.jpg(\?.*)?$/i.test(img) ||
+    /^\/products\/wines\/.+-(label|tasting)\.jpg(\?.*)?$/i.test(img)
+  );
+}
+
 function normalizeProductImages(images: unknown, fallback?: string[]): string[] {
-  const source = Array.isArray(images) && images.length > 0 ? images : (fallback || []);
-  return source
-    .filter((img): img is string => typeof img === 'string' && img.trim().length > 0)
-    .map((img) => {
-      // Normalize legacy coffee packet .png paths that were replaced with optimized .jpg files
-      if (/^\/products\/[a-z0-9-]+\.png(\?.*)?$/i.test(img)) {
-        return img.replace(/\.png(\?.*)?$/i, '.jpg?v=5');
-      }
-      return img;
-    });
+  const cleanedInput = Array.isArray(images)
+    ? images
+        .filter((img): img is string => typeof img === 'string' && img.trim().length > 0)
+        .filter((img) => !isRemovedGeneratedSlide(img))
+        .map((img) => {
+          // Normalize legacy coffee packet .png paths that were replaced with optimized .jpg files
+          if (/^\/products\/[a-z0-9-]+\.png(\?.*)?$/i.test(img)) {
+            return img.replace(/\.png(\?.*)?$/i, '.jpg?v=5');
+          }
+          return img;
+        })
+    : [];
+
+  if (cleanedInput.length > 0) return cleanedInput;
+  return (fallback || []).filter((img) => !isRemovedGeneratedSlide(img));
 }
 
 let firestoreSyncStarted = false;
@@ -524,6 +536,12 @@ export function initStoreData() {
       if (initial && p.grindOptions === undefined) {
         hasChanged = true;
         updated = { ...updated, grindOptions: initial.grindOptions };
+      }
+      const origImages = updated.images || [];
+      const normalizedImages = normalizeProductImages(origImages, initial?.images);
+      if (JSON.stringify(normalizedImages) !== JSON.stringify(origImages)) {
+        hasChanged = true;
+        updated = { ...updated, images: normalizedImages };
       }
       const origBadges = updated.badges || [];
       const filteredBadges = origBadges.filter((b) => !b.toLowerCase().includes('free delivery'));
